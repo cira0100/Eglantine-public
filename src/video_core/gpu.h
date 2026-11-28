@@ -25,6 +25,7 @@ class System;
 
 namespace VideoCore {
 class RendererBase;
+class LoadProgressSink;
 class ShaderNotify;
 } // namespace VideoCore
 
@@ -219,6 +220,10 @@ public:
     /// Returns a const reference to the shader notifier.
     [[nodiscard]] const VideoCore::ShaderNotify& ShaderNotify() const;
 
+    /// Where a disk cache that loads after the frontend's load call (VTX-HLE's pipeline cache)
+    /// reports to the loading screen.
+    [[nodiscard]] VideoCore::LoadProgressSink& LoadProgress();
+
     [[nodiscard]] u64 GetTicks() const;
 
     [[nodiscard]] bool IsAsync() const;
@@ -229,6 +234,9 @@ public:
     [[nodiscard]] bool UseNvdec() const;
 
     void RendererFrameEndNotify();
+
+    void RecordNx2VideoFrame();
+    [[nodiscard]] bool IsNx2VideoPlaying() const;
 
     void RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers,
                           std::vector<Service::Nvidia::NvFence>&& fences);
@@ -256,6 +264,11 @@ public:
 
     /// Notify rasterizer that any caches of the specified region should be flushed to Switch memory
     [[nodiscard]] VideoCore::RasterizerDownloadArea OnCPURead(DAddr addr, u64 size);
+
+    /// An area OnCPURead returned answers later reads only while this stays the same. With
+    /// ordered reads it moves with every command queued for the GPU thread,
+    /// which may write the area.
+    [[nodiscard]] u64 ReadAreaEpoch() const;
 
     /// Notify rasterizer that any caches of the specified region should be flushed to Switch memory
     void FlushRegion(DAddr addr, u64 size);

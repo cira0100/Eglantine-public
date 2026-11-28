@@ -91,6 +91,10 @@ struct RuntimeInfo {
     VaryingState previous_stage_stores;
     /// Fragment stage after a mesh program: generic inputs it writes per primitive.
     std::bitset<32> per_primitive_generics{};
+    /// Screen-linear generics the fragment stage reads: the last vertex stage writes them times
+    /// w, the fragment stage reads them perspective-correct times FragCoord.w (see
+    /// ScreenLinearGenerics in vk_pipeline_cache.cpp).
+    std::bitset<32> screen_linear_generics{};
     std::map<IR::Attribute, IR::Attribute> previous_stage_legacy_stores_mapping;
 
     bool convert_depth_mode{};
@@ -120,6 +124,10 @@ struct RuntimeInfo {
 
     /// Dual source blending
     bool dual_source_blend{};
+
+    /// Saturate, clamp and FMNMX return the operand that isn't NaN, as on the guest GPU
+    /// (SPIR-V NMin/NMax instead of FClamp/FMin/FMax, whose result is undefined for NaN).
+    bool nan_safe_min_max{};
 
     /// Mesh program on a device without VK_EXT_mesh_shader: emit it as a compute shader that
     /// writes its vertices and primitives to the storage buffer at mesh_output_binding (see

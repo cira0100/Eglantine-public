@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "common/assert.h"
+#include "common/game_presets.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "core/core.h"
@@ -46,6 +48,7 @@
 #include "video_core/nx2.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/renderer_base.h"
+#include "video_core/load_progress.h"
 #include "video_core/shader_notify.h"
 
 namespace Tegra {
@@ -238,9 +241,27 @@ struct GPU::Impl {
         cpu_context->DoneCurrent();
     }
 
-    /// Push GPU command entries to be processed
+    void RecordNx2VideoFrame() {
+        last_video_frame.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                               std::memory_order_relaxed);
+    }
+
+    bool IsNx2VideoPlaying() const {
+        const auto last_frame = last_video_frame.load(std::memory_order_relaxed);
+        return last_frame != 0 &&
+               std::chrono::steady_clock::now().time_since_epoch() -
+                       std::chrono::steady_clock::duration{last_frame} <
+                   std::chrono::milliseconds{500};
+    }
+
     void PushGPUEntries(s32 channel, Tegra::CommandList&& entries) {
-        gpu_thread.SubmitList(channel, std::move(entries), is_async);
+        // Yoshi's first movie color pass can read invalid TICs for the textures bound at
+        // cbuf 3 offsets 0x0 and 0x8 when submissions run ahead.
+        const bool sync_movie = is_async &&
+                                system.GetApplicationProcessProgramID() == Settings::YoshiProgramId &&
+                                Settings::values.yoshi_sync_movie_submits.GetValue() &&
+                                IsNx2VideoPlaying();
+        gpu_thread.SubmitList(channel, std::move(entries), is_async && !sync_movie);
     }
 
     // Queued without waiting, also with synchronous GPU: callers hold nx2:gpu locks that the GPU
@@ -282,9 +303,49 @@ struct GPU::Impl {
         gpu_thread.FlushRegion(addr, size, is_async);
     }
 
+    /// Preemptive areas are written back at fences, but the asynchronous GPU thread may not have
+    /// run the commands that write them yet, and report and semaphore values stay in the query
+    /// cache until it is flushed. Yoshi and the Mysterious Book read such stale values and
+    /// corrupted its own heap (2162-0001 after the first movie), then drew with garbage state.
+    /// Reads run behind the queued work, with synchronous GPU emulation too (Yoshi corrupted
+    /// itself there the same way). EDEN_NX2_ORDERED_READS=0: off.
+    bool OrderedReads() const {
+        static const bool ordered_reads = [] {
+            const char* value = std::getenv("EDEN_NX2_ORDERED_READS");
+            return value == nullptr || value[0] != '0';
+        }();
+        return ordered_reads;
+    }
+
+    /// Runs a read's flush on the GPU thread and waits for it. Ordered reads run it after every
+    /// command queued before the read: a sync operation runs at the GPU thread's next TickWork,
+    /// which draws reach in the middle of a command list.
+    void RunReadFlush(std::function<void()>&& flush) {
+        if (OrderedReads()) {
+            gpu_thread.RunOrdered(std::move(flush), is_async);
+            return;
+        }
+        const u64 fence = RequestSyncOperation(std::move(flush));
+        gpu_thread.TickGPU(is_async);
+        WaitForSyncOperation(fence);
+    }
+
+    u64 ReadAreaEpoch() const {
+        return OrderedReads() ? gpu_thread.WorkPushed() : 0;
+    }
+
     VideoCore::RasterizerDownloadArea OnCPURead(DAddr addr, u64 size) {
         auto raster_area = renderer->ReadRasterizer()->GetFlushArea(addr, size);
         if (raster_area.preemtive) {
+            if (!OrderedReads()) {
+                return raster_area;
+            }
+            RunReadFlush([this, raster_area]() {
+                InvalidateGPUCache();
+                renderer->ReadRasterizer()->FlushRegion(
+                    raster_area.start_address, raster_area.end_address - raster_area.start_address,
+                    VideoCommon::CacheType::BufferCache | VideoCommon::CacheType::QueryCache);
+            });
             return raster_area;
         }
         raster_area.preemtive = true;
@@ -295,13 +356,11 @@ struct GPU::Impl {
                      raster_area.start_address, raster_area.end_address,
                      reads.load(std::memory_order_relaxed));
         }
-        const u64 fence = RequestSyncOperation([this, raster_area]() {
+        RunReadFlush([this, raster_area]() {
             // Apply collected guest writes before downloading GPU data over guest memory.
             InvalidateGPUCache();
             renderer->ReadRasterizer()->FlushRegion(raster_area.start_address, raster_area.end_address - raster_area.start_address);
         });
-        gpu_thread.TickGPU(is_async);
-        WaitForSyncOperation(fence);
         return raster_area;
     }
 
@@ -400,6 +459,8 @@ struct GPU::Impl {
     // previous members has been destroyed
     VideoCommon::GPUThread::ThreadManager gpu_thread;
 
+    /// Declared before the renderer so it outlives the renderer's workers that report to it.
+    VideoCore::LoadProgressSink load_progress;
     std::unique_ptr<VideoCore::RendererBase> renderer;
     const bool use_nvdec;
 
@@ -422,6 +483,7 @@ struct GPU::Impl {
     std::atomic<bool> has_sync_requests{};
     std::atomic<u64> current_sync_fence{};
     std::atomic<u64> present_ns{};
+    std::atomic<std::chrono::steady_clock::rep> last_video_frame{};
     mutable std::atomic<s8> legacy_timestamps{-1};
     u64 last_sync_fence{};
 
@@ -571,6 +633,10 @@ const VideoCore::ShaderNotify& GPU::ShaderNotify() const {
     return impl->shader_notify;
 }
 
+VideoCore::LoadProgressSink& GPU::LoadProgress() {
+    return impl->load_progress;
+}
+
 void GPU::RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers,
                            std::vector<Service::Nvidia::NvFence>&& fences) {
     impl->RequestComposite(std::move(layers), std::move(fences));
@@ -604,6 +670,14 @@ void GPU::RendererFrameEndNotify() {
     impl->RendererFrameEndNotify();
 }
 
+void GPU::RecordNx2VideoFrame() {
+    impl->RecordNx2VideoFrame();
+}
+
+bool GPU::IsNx2VideoPlaying() const {
+    return impl->IsNx2VideoPlaying();
+}
+
 void GPU::Start() {
     impl->Start();
 }
@@ -630,6 +704,10 @@ void GPU::PushGPUEntries(s32 channel, Tegra::CommandList&& entries) {
 
 VideoCore::RasterizerDownloadArea GPU::OnCPURead(PAddr addr, u64 size) {
     return impl->OnCPURead(addr, size);
+}
+
+u64 GPU::ReadAreaEpoch() const {
+    return impl->ReadAreaEpoch();
 }
 
 void GPU::FlushRegion(DAddr addr, u64 size) {

@@ -49,6 +49,7 @@ add_library(core STATIC
     debugger/gdbstub.h
     debugger/gdbstub_arch.cpp
     debugger/gdbstub_arch.h
+    debugger/mapped_range_hook.h
     debugger/nx2_debug_server.cpp
     debugger/nx2_debug_server.h
     debugger/nx2_debug_tools.cpp
@@ -67,6 +68,8 @@ add_library(core STATIC
     file_sys/content_archive.h
     file_sys/control_metadata.cpp
     file_sys/control_metadata.h
+    file_sys/decrypted_nca.cpp
+    file_sys/decrypted_nca.h
     file_sys/errors.h
     file_sys/fs_directory.h
     file_sys/fs_file.h
@@ -142,6 +145,8 @@ add_library(core STATIC
     file_sys/registered_cache.h
     file_sys/nup_container.cpp
     file_sys/nup_container.h
+    file_sys/music_extract.cpp
+    file_sys/music_extract.h
     file_sys/nup_writer.cpp
     file_sys/nup_writer.h
     file_sys/romfs.cpp
@@ -402,6 +407,43 @@ add_library(core STATIC
     hle/kernel/svc_results.h
     hle/kernel/svc_types.h
     hle/result.h
+    hle/nvn/aapcs64.h
+    hle/nvn/bridge.cpp
+    hle/nvn/bridge.h
+    hle/nvn/config.h
+    hle/nvn/dynsym.cpp
+    hle/nvn/dynsym.h
+    hle/nvn/function_table.cpp
+    hle/nvn/function_table.h
+    hle/nvn/functions_buffer.cpp
+    hle/nvn/functions_cmdbuf.cpp
+    hle/nvn/functions_cmdbuf_bind.cpp
+    hle/nvn/functions_device.cpp
+    hle/nvn/functions_dlss.cpp
+    hle/nvn/functions_event.cpp
+    hle/nvn/functions_native_image.cpp
+    hle/nvn/functions_nv.cpp
+    hle/nvn/functions_pool.cpp
+    hle/nvn/functions_program.cpp
+    hle/nvn/functions_queue.cpp
+    hle/nvn/functions_sampler.cpp
+    hle/nvn/functions_state.cpp
+    hle/nvn/functions_sync.cpp
+    hle/nvn/functions_texture.cpp
+    hle/nvn/functions_window.cpp
+    hle/nvn/hle_call.h
+    hle/nvn/hle_running.h
+    hle/nvn/hle_runtime.cpp
+    hle/nvn/hle_runtime.h
+    hle/nvn/present_pacing.h
+    hle/nvn/sdk_device_info.cpp
+    hle/nvn/sdk_device_info.h
+    hle/nvn/sdk_dlss_layout.cpp
+    hle/nvn/sdk_dlss_layout.h
+    hle/nvn/sdk_impl_table.cpp
+    hle/nvn/sdk_impl_table.h
+    hle/nvn/thunk_encoding.cpp
+    hle/nvn/thunk_encoding.h
     hle/service/acc/acc.cpp
     hle/service/acc/acc.h
     hle/service/acc/async_context.cpp
@@ -1055,6 +1097,8 @@ add_library(core STATIC
     hle/service/nx2_streamplay.h
     hle/service/nx2_stub_interface.h
     hle/service/nx2_gsv.h
+    hle/service/nx2_native_image_directory.h
+    hle/service/nx2_native_pool.h
     hle/service/nx2_frame_interval.h
     hle/service/nx2_oot_time.h
     hle/service/services.cpp
@@ -1175,6 +1219,8 @@ add_library(core STATIC
     loader/nsp.h
     loader/nup.cpp
     loader/nup.h
+    loader/nx.cpp
+    loader/nx.h
     loader/xci.cpp
     loader/xci.h
     memory.cpp
@@ -1184,6 +1230,10 @@ add_library(core STATIC
     memory/dmnt_cheat_types.h
     memory/dmnt_cheat_vm.cpp
     memory/dmnt_cheat_vm.h
+    memory/page_tracker.h
+    memory/page_tracker_state.cpp
+    memory/page_tracker_state.h
+    memory/read_traps.h
     perf_stats.cpp
     perf_stats.h
     reporter.cpp
@@ -1250,7 +1300,7 @@ target_link_libraries(core PRIVATE
     RenderDoc::API
     ZLIB::ZLIB)
 
-target_link_libraries(core PUBLIC httplib::httplib zstd::zstd)
+target_link_libraries(core PUBLIC httplib::httplib zstd::zstd nxformat_reader)
 
 if (ENABLE_WEB_SERVICE)
     target_compile_definitions(core PUBLIC ENABLE_WEB_SERVICE)

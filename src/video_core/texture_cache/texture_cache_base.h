@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <type_traits>
 // TODO: find out which don't require stable iters
 #include <unordered_map>
@@ -100,6 +101,21 @@ public:
     // TODO: still relies on bad iterators :(
     std::unordered_map<TICEntry, ImageViewId> image_views;
     std::unordered_map<TSCEntry, SamplerId> samplers;
+
+    struct ValidImageEntry {
+        std::array<u64, 4> raw{};
+        size_t memory_id{};
+        u64 map_serial{};
+        bool valid{};
+    };
+    std::array<ValidImageEntry, 64> valid_image_entries{};
+    struct ResolvedImageEntry {
+        std::array<u64, 4> raw{};
+        size_t memory_id{};
+        u64 map_serial{};
+        ImageViewId id{};
+    };
+    std::array<ResolvedImageEntry, 256> resolved_image_entries{};
 
     TextureCacheGPUMap* gpu_page_table = nullptr;
     TextureCacheGPUMap* sparse_page_table = nullptr;
@@ -202,6 +218,9 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     /// SparseTiles images: binds and uploads the parts written since the last upload.
     void RefreshSparseTiles(Image& image);
 
+    /// Brings a SparseTilesUnmapped image up to date with the tiles mapped now (see the flag).
+    void RefreshUnmappedSparseTiles(Image& image, ImageId image_id);
+
     /// Image::BindTiles, counting what it binds in total_used_memory.
     bool BindSparseTiles(Image& image, std::span<const LevelRect> rects);
 
@@ -246,6 +265,11 @@ public:
 
     /// Notify the cache that a new frame has been queued
     void TickFrame();
+
+    /// Mark guest-backed ASTC textures for re-transcode the next time they are used.
+    size_t InvalidateAstcTranscodes() requires requires(const Runtime& rt, const Image& image) {
+        rt.CanFuseAstc(image);
+    };
 
     /// Return a constant reference to the given image view id
     [[nodiscard]] const ImageView& GetImageView(ImageViewId id) const noexcept;
@@ -332,7 +356,7 @@ public:
     }
 
     /// Mark images in a range as modified from the CPU
-    void WriteMemory(DAddr cpu_addr, size_t size);
+    void WriteMemory(DAddr cpu_addr, size_t size, std::string_view source = "unspecified");
 
     /// Download contents of host images to guest memory in a region
     void DownloadMemory(DAddr cpu_addr, size_t size);
@@ -556,6 +580,8 @@ private:
     /// Mark an image as modified from the GPU
     void MarkModification(ImageBase& image) noexcept;
 
+    void ArmImageReadTraps(ImageBase& image);
+
     /// Synchronize image aliases, copying data if needed
     void SynchronizeAliases(ImageId image_id);
 
@@ -703,6 +729,7 @@ private:
     u64 modification_tick = 0;
     u64 frame_start_modification_tick = 0;
     u64 frame_tick = 0;
+    u64 sparse_tiles_refreshed = 0; ///< SparseTilesUnmapped images brought up to date
 
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
                                                Common::ThreadPlacement::Efficiency};

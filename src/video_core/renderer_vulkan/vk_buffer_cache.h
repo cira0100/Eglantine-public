@@ -61,6 +61,10 @@ public:
 
     [[nodiscard]] bool IsRegionUsed(u64 offset, u64 size) const noexcept;
 
+    /// Whether the region was used since the last render pass ended (Scheduler::PassEpoch): by
+    /// a draw of the current pass, its first draw's bindings, or a hoisted upload.
+    [[nodiscard]] bool IsRegionUsedInPass(u64 offset, u64 size) const noexcept;
+
     void MarkUsage(u64 offset, u64 size) noexcept;
 
     void ResetUsageTracking() noexcept {
@@ -88,8 +92,10 @@ private:
     vk::Buffer buffer;
     std::vector<BufferView> views;
     VideoCommon::UsageTracker tracker;
+    VideoCommon::UsageTracker pass_tracker; ///< usage within the held render pass
     VkDeviceAddress device_address{};
     u64 last_usage_tick{};
+    u64 pass_epoch{};
     bool is_null{};
     bool sparse_compatible{};
 };
@@ -146,7 +152,7 @@ public:
 
     [[nodiscard]] StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
 
-    bool CanReorderUpload(const Buffer& buffer, std::span<const VideoCommon::BufferCopy> copies);
+    bool CanReorderUpload(Buffer& buffer, std::span<const VideoCommon::BufferCopy> copies);
 
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
 
@@ -179,6 +185,7 @@ public:
         VkBuffer buffer;
         VkDeviceAddress device_address; // base of `buffer`, 0 without buffer device address
         u32 offset;
+        const u8* mapped{};
     };
 
     std::span<u8> BindMappedUniformBuffer([[maybe_unused]] size_t stage,
@@ -189,6 +196,7 @@ public:
             .buffer = ref.buffer,
             .device_address = ref.device_address,
             .offset = static_cast<u32>(ref.offset),
+            .mapped = ref.mapped_span.data(),
         };
         RebindStreamUniform(last_stream_uniform, size);
         return ref.mapped_span;
@@ -206,19 +214,25 @@ public:
 #endif
     }
 
+    [[nodiscard]] uintptr_t HostImportChunkSize() const {
+        return host_importer.ChunkSize();
+    }
+
     /// Binds the guest's own memory at `host_ptr` as a uniform buffer, with no copy (the host GPU
     /// reads the pages live). False when the memory cannot be imported or the offset does not
     /// meet the uniform buffer alignment; the caller then copies as usual.
-    bool TryBindImportedUniformBuffer(const u8* host_ptr, u32 size) {
+    bool TryBindImportedUniformBuffer(const u8* host_ptr, u32 size,
+                                      std::span<const u8> chunk = {}) {
         const u64 alignment = device.GetUniformBufferAlignment();
         if (alignment > 1 && (reinterpret_cast<uintptr_t>(host_ptr) & 0xfff) % alignment != 0) {
             return false;
         }
         HostImporter::Ref ref;
-        if (!host_importer.Get(host_ptr, size, ref)) {
+        if (!host_importer.Get(host_ptr, size, ref, chunk)) {
             return false;
         }
         guest_descriptor_queue.AddBuffer(ref.buffer, ref.address, ref.offset, size);
+        guest_descriptor_queue.TraceMappedBuffer({host_ptr, size});
         return true;
     }
 
@@ -233,6 +247,7 @@ public:
     /// it and the GPU has not even started on it.
     void RebindStreamUniform(const StreamUniformRef& ref, u32 size) {
         guest_descriptor_queue.AddBuffer(ref.buffer, ref.device_address, ref.offset, size);
+        if (ref.mapped) guest_descriptor_queue.TraceMappedBuffer({ref.mapped, size});
     }
 
     [[nodiscard]] VkDeviceSize SparseAlignmentFor(bool sparse_compatible) const noexcept {
@@ -304,6 +319,10 @@ public:
     }
 
 private:
+    /// Set by CanReorderUpload for the CopyBuffer that follows it: the upload can run before
+    /// the held render pass.
+    bool hoist_next_upload{};
+
     void BindBuffer(const Buffer& buffer, u32 offset, u32 size) {
         const VkBuffer handle = buffer.Handle();
         if (handle == VK_NULL_HANDLE) {
@@ -322,7 +341,7 @@ private:
     MemoryAllocator& memory_allocator;
     Scheduler& scheduler;
     StagingBufferPool& staging_pool;
-    HostImporter host_importer{device};
+    HostImporter host_importer;
     GuestDescriptorQueue& guest_descriptor_queue;
 
     std::shared_ptr<QuadArrayIndexBuffer> quad_array_index_buffer;
