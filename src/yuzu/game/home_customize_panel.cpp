@@ -24,12 +24,12 @@
 #include <QVBoxLayout>
 
 #include "qt_common/config/uisettings.h"
+#include "qt_common/icons.h"
 #include "yuzu/game/home_background.h"
 #include "yuzu/game/home_customize_panel.h"
 
 namespace {
 
-constexpr std::array<u32, 4> IconSizeSteps{32, 64, 128, 256};
 constexpr QSize RecentThumbSize{88, 50};
 constexpr int CornerRadius = 8;
 
@@ -48,15 +48,12 @@ constexpr std::array<HomeBackground::Kind, 3> Kinds{
     HomeBackground::Kind::Gradient,
 };
 
+u32 IconSizeAt(int step) {
+    return UISettings::MinGameIconSize + static_cast<u32>(step) * UISettings::GameIconSizeStep;
+}
+
 int IconSizeToStep(u32 size) {
-    int best = 0;
-    for (int i = 0; i < static_cast<int>(IconSizeSteps.size()); ++i) {
-        if (std::abs(static_cast<int>(IconSizeSteps[i]) - static_cast<int>(size)) <
-            std::abs(static_cast<int>(IconSizeSteps[best]) - static_cast<int>(size))) {
-            best = i;
-        }
-    }
-    return best + 1;
+    return static_cast<int>((size - UISettings::MinGameIconSize) / UISettings::GameIconSizeStep);
 }
 
 QString LocalPathFromMime(const QMimeData* mime) {
@@ -318,6 +315,7 @@ void BackgroundDropZone::dropEvent(QDropEvent* event) {
 }
 
 ColorSwatchButton::ColorSwatchButton(QWidget* parent) : QPushButton{parent} {
+    setObjectName(QStringLiteral("colorSwatch"));
     setCursor(Qt::PointingHandCursor);
     setFixedSize(72, 24);
 }
@@ -373,6 +371,7 @@ HomeCustomizePanel::HomeCustomizePanel(HomeBackground* background_, QWidget* par
     title_icon = new QLabel(scroll_content);
     title_label = MakeHeading(scroll_content, 1.4);
     close_button = new QToolButton(scroll_content);
+    close_button->setObjectName(QStringLiteral("customizeClose"));
     close_button->setAutoRaise(true);
     close_button->setIconSize(QSize(16, 16));
     connect(close_button, &QToolButton::clicked, this, &HomeCustomizePanel::CloseRequested);
@@ -394,9 +393,9 @@ HomeCustomizePanel::HomeCustomizePanel(HomeBackground* background_, QWidget* par
         auto* button = new QToolButton(scroll_content);
         button->setCheckable(true);
         button->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
-        button->setIconSize(QSize(40, 40));
+        button->setIconSize(QSize(34, 34));
         button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        button->setMinimumHeight(84);
+        button->setMinimumHeight(74);
         kind_group->addButton(button, static_cast<int>(i));
         kind_row->addWidget(button);
         kind_buttons[i] = button;
@@ -413,17 +412,28 @@ HomeCustomizePanel::HomeCustomizePanel(HomeBackground* background_, QWidget* par
             emit BackgroundColorRequested(index, picked);
         }
     };
+    const auto make_reset_button = [scroll_content](QToolButton*& button) {
+        button = new QToolButton(scroll_content);
+        button->setAutoRaise(true);
+        button->setCursor(Qt::PointingHandCursor);
+        button->setText(QStringLiteral("\u21A9"));
+        button->setFixedSize(24, 24);
+    };
     solid_row = new QWidget(scroll_content);
     auto* solid_layout = new QHBoxLayout(solid_row);
     solid_layout->setContentsMargins(0, 0, 0, 0);
     solid_layout->setSpacing(8);
     solid_label = new QLabel(solid_row);
     solid_swatch = new ColorSwatchButton(solid_row);
+    make_reset_button(solid_reset);
     solid_layout->addWidget(solid_label);
     solid_layout->addStretch(1);
     solid_layout->addWidget(solid_swatch);
+    solid_layout->addWidget(solid_reset);
     connect(solid_swatch, &QAbstractButton::clicked, this,
             [this, choose_color] { choose_color(solid_swatch, 0); });
+    connect(solid_reset, &QAbstractButton::clicked, this,
+            [this] { emit BackgroundColorResetRequested(0); });
     layout->addWidget(solid_row);
 
     gradient_row = new QWidget(scroll_content);
@@ -433,14 +443,22 @@ HomeCustomizePanel::HomeCustomizePanel(HomeBackground* background_, QWidget* par
     gradient_label = new QLabel(gradient_row);
     gradient_swatch_start = new ColorSwatchButton(gradient_row);
     gradient_swatch_end = new ColorSwatchButton(gradient_row);
+    make_reset_button(gradient_reset_start);
+    make_reset_button(gradient_reset_end);
     gradient_layout->addWidget(gradient_label);
     gradient_layout->addStretch(1);
     gradient_layout->addWidget(gradient_swatch_start);
+    gradient_layout->addWidget(gradient_reset_start);
     gradient_layout->addWidget(gradient_swatch_end);
+    gradient_layout->addWidget(gradient_reset_end);
     connect(gradient_swatch_start, &QAbstractButton::clicked, this,
             [this, choose_color] { choose_color(gradient_swatch_start, 0); });
     connect(gradient_swatch_end, &QAbstractButton::clicked, this,
             [this, choose_color] { choose_color(gradient_swatch_end, 1); });
+    connect(gradient_reset_start, &QAbstractButton::clicked, this,
+            [this] { emit BackgroundColorResetRequested(0); });
+    connect(gradient_reset_end, &QAbstractButton::clicked, this,
+            [this] { emit BackgroundColorResetRequested(1); });
     layout->addWidget(gradient_row);
 
     drop_zone = new BackgroundDropZone(background, scroll_content);
@@ -490,9 +508,9 @@ HomeCustomizePanel::HomeCustomizePanel(HomeBackground* background_, QWidget* par
         auto* button = new QToolButton(scroll_content);
         button->setCheckable(true);
         button->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
-        button->setIconSize(QSize(40, 40));
+        button->setIconSize(QSize(34, 34));
         button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        button->setMinimumHeight(84);
+        button->setMinimumHeight(74);
         mode_group->addButton(button, static_cast<int>(i));
         mode_row->addWidget(button);
         mode_buttons[i] = button;
@@ -537,32 +555,6 @@ HomeCustomizePanel::HomeCustomizePanel(HomeBackground* background_, QWidget* par
     });
     cartridge_layout->addLayout(cartridge_buttons_row);
     layout->addWidget(cartridge_row);
-
-    // The centered card's share of the carousel view's height.
-    card_size_row = new QWidget(scroll_content);
-    auto* card_size_layout = new QVBoxLayout(card_size_row);
-    card_size_layout->setContentsMargins(0, 0, 0, 0);
-    card_size_layout->setSpacing(8);
-    card_size_label = MakeHeading(card_size_row);
-    card_size_layout->addWidget(card_size_label);
-    auto* card_size_buttons_row = new QHBoxLayout;
-    card_size_buttons_row->setSpacing(8);
-    card_size_group = new QButtonGroup(this);
-    card_size_group->setExclusive(true);
-    for (size_t i = 0; i < card_size_buttons.size(); ++i) {
-        auto* button = new QToolButton(card_size_row);
-        button->setCheckable(true);
-        button->setFixedHeight(28);
-        button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        card_size_group->addButton(button, static_cast<int>(i));
-        card_size_buttons_row->addWidget(button);
-        card_size_buttons[i] = button;
-    }
-    connect(card_size_group, &QButtonGroup::idClicked, this, [this](int id) {
-        emit CarouselCardSizeRequested(static_cast<u8>(id));
-    });
-    card_size_layout->addLayout(card_size_buttons_row);
-    layout->addWidget(card_size_row);
 
     // How many cards the carousel stacks up on each side of the centered one.
     side_count_row = new QWidget(scroll_content);
@@ -612,21 +604,24 @@ HomeCustomizePanel::HomeCustomizePanel(HomeBackground* background_, QWidget* par
     layout->addLayout(size_row);
 
     icon_size_slider = new QSlider(Qt::Horizontal, scroll_content);
-    icon_size_slider->setRange(1, static_cast<int>(IconSizeSteps.size()));
+    icon_size_slider->setRange(0, IconSizeToStep(UISettings::MaxGameIconSize));
     icon_size_slider->setPageStep(1);
     icon_size_slider->setTickPosition(QSlider::TicksBelow);
     icon_size_slider->setTickInterval(1);
-    // Changing the icon size rebuilds the game list, so apply on release, not while dragging.
-    connect(icon_size_slider, &QSlider::valueChanged, this, [this](int) {
+    connect(icon_size_slider, &QSlider::valueChanged, this, [this](int step) {
         UpdateIconSizeLabel();
-        if (!syncing && !icon_size_slider->isSliderDown()) {
-            emit GameIconSizeRequested(IconSizeSteps[icon_size_slider->value() - 1]);
+        if (!syncing) {
+            emit GameIconSizeRequested(IconSizeAt(step));
         }
     });
-    connect(icon_size_slider, &QSlider::sliderReleased, this, [this] {
-        emit GameIconSizeRequested(IconSizeSteps[icon_size_slider->value() - 1]);
-    });
     layout->addWidget(icon_size_slider);
+
+    reset_button = new QPushButton(scroll_content);
+    reset_button->setCursor(Qt::PointingHandCursor);
+    connect(reset_button, &QAbstractButton::clicked, this,
+            &HomeCustomizePanel::ResetOptionsRequested);
+    layout->addSpacing(8);
+    layout->addWidget(reset_button);
 
     layout->addStretch(1);
 
@@ -642,16 +637,6 @@ void HomeCustomizePanel::SyncFromSettings() {
     const auto mode = UISettings::values.game_list_mode.GetValue();
     for (size_t i = 0; i < Modes.size(); ++i) {
         mode_buttons[i]->setChecked(Modes[i] == mode);
-    }
-
-    // The card size choice only exists in the carousel.
-    card_size_row->setVisible(mode == Settings::GameListMode::CarouselView);
-    size_t size_index = UISettings::values.carousel_card_size.GetValue();
-    if (size_index >= card_size_buttons.size()) {
-        size_index = 0;
-    }
-    for (size_t i = 0; i < card_size_buttons.size(); ++i) {
-        card_size_buttons[i]->setChecked(i == size_index);
     }
 
     // The stack depth choice only exists in the carousel; a hand-edited config value checks
@@ -695,9 +680,9 @@ void HomeCustomizePanel::SyncFromSettings() {
     solid_row->setVisible(kind == HomeBackground::Kind::Solid);
     gradient_row->setVisible(kind == HomeBackground::Kind::Gradient);
 
-    const u32 icon_size = UISettings::values.game_icon_size.GetValue();
+    // The size of the current mode: each mode keeps its own.
     if (!icon_size_slider->isSliderDown()) {
-        icon_size_slider->setValue(IconSizeToStep(icon_size));
+        icon_size_slider->setValue(IconSizeToStep(UISettings::GameIconSize(mode)));
     }
     UpdateIconSizeLabel();
 
@@ -828,18 +813,19 @@ void HomeCustomizePanel::RefreshGlyphs() {
     for (size_t i = 0; i < Kinds.size(); ++i) {
         kind_buttons[i]->setIcon(MakeKindIcon(Kinds[i], color, dpr));
     }
-    close_button->setIcon(HomeGlyphs::Close(color, dpr));
+    close_button->setIcon(QtCommon::Icons::Get(QStringLiteral("close"), color));
     title_icon->setPixmap(
-        HomeGlyphs::Brush(pal.color(QPalette::Highlight), dpr, 22).pixmap(QSize(22, 22), dpr));
+        QtCommon::Icons::Pixmap(QStringLiteral("paintbrush"), 22, pal.color(QPalette::Highlight)));
 }
 
 void HomeCustomizePanel::UpdateIconSizeLabel() {
-    static constexpr std::array<const char*, 4> names{
-        QT_TR_NOOP("Small"), QT_TR_NOOP("Standard"), QT_TR_NOOP("Large"), QT_TR_NOOP("Full Size")};
-    const int step = icon_size_slider->value();
-    icon_size_value->setText(QStringLiteral("%1 (%2px)")
-                                 .arg(tr(names[step - 1]))
-                                 .arg(IconSizeSteps[step - 1]));
+    const u32 size = IconSizeAt(icon_size_slider->value());
+    const char* name = size == 64    ? QT_TR_NOOP("Standard")
+                       : size == 128 ? QT_TR_NOOP("Large")
+                       : size == 256 ? QT_TR_NOOP("Full Size")
+                                     : nullptr;
+    icon_size_value->setText(name ? QStringLiteral("%1 (%2px)").arg(tr(name)).arg(size)
+                                  : QStringLiteral("%1px").arg(size));
 }
 
 void HomeCustomizePanel::RetranslateUI() {
@@ -852,8 +838,11 @@ void HomeCustomizePanel::RetranslateUI() {
     solid_label->setText(tr("Color"));
     gradient_label->setText(tr("Colors"));
     solid_swatch->setToolTip(tr("Choose the solid background color"));
+    solid_reset->setToolTip(tr("Reset to the default color"));
     gradient_swatch_start->setToolTip(tr("Choose the gradient start color"));
     gradient_swatch_end->setToolTip(tr("Choose the gradient end color"));
+    gradient_reset_start->setToolTip(tr("Reset to the default color"));
+    gradient_reset_end->setToolTip(tr("Reset to the default color"));
     drop_zone->setToolTip(tr("Click to choose a background, or drop an image or video here"));
     recent_label->setText(tr("Recent backgrounds"));
     mode_label->setText(tr("Display Mode"));
@@ -867,13 +856,6 @@ void HomeCustomizePanel::RetranslateUI() {
     cartridge_label->setToolTip(tr("The frame game cards use when icon borders are on"));
     cartridge_buttons[0]->setText(tr("Border"));
     cartridge_buttons[1]->setText(tr("SVG"));
-    card_size_label->setText(tr("Card size"));
-    card_size_label->setToolTip(tr("Size of the centered game card in the carousel view"));
-    card_size_buttons[0]->setText(tr("Full"));
-    card_size_buttons[1]->setText(tr("3/4"));
-    card_size_buttons[2]->setText(tr("2/3"));
-    card_size_buttons[3]->setText(tr("1/2"));
-    card_size_buttons[4]->setText(tr("1/3"));
     side_count_label->setText(tr("Cards per side"));
     side_count_label->setToolTip(tr("How many game cards the carousel stacks up on each side "
                                     "of the centered one"));
@@ -884,6 +866,8 @@ void HomeCustomizePanel::RetranslateUI() {
     banner_check->setToolTip(tr("Behind the carousel, show the centered game's banner, softly "
                                 "blurred, when the game has one"));
     icon_size_title->setText(tr("Icon size"));
+    reset_button->setText(tr("Reset options"));
+    reset_button->setToolTip(tr("Restore every customization option to its default"));
     UpdateIconSizeLabel();
 }
 

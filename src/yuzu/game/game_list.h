@@ -28,6 +28,7 @@
 #include "qt_common/util/game.h"
 
 class QVariantAnimation;
+class QColor;
 
 class GameCard;
 class GameListModel;
@@ -105,6 +106,8 @@ public:
     void ResetViewMode();
 
     void ShowCustomizePanel(bool show);
+    /// Replaces a solid home background with the colour that suits the theme just applied.
+    void ApplyThemeBackgroundColor(const QColor& color);
     void ShowGameDetails(const QModelIndex& index);
     void HideGameDetails();
     /// Selects the game with this path and opens its sidebar, now and again after the next
@@ -148,7 +151,6 @@ signals:
                         const QtCommon::Game::ShortcutTarget target);
     void OpenPerGameGeneralRequested(const std::string& file);
     void ResetRecommendedSettingsPromptRequested(u64 program_id);
-    void LinkToRyujinxRequested(const u64& program_id);
     void OpenDirectory(const QString& directory);
     void AddDirectory();
     void ShowList(bool show);
@@ -156,14 +158,16 @@ signals:
     void SaveConfig();
     void GameListModeRequested(Settings::GameListMode mode);
     void GameIconSizeRequested(u32 size);
+    void ShowGameNameToggleRequested();
 
 private slots:
     void OnTextChanged(const QString& new_text);
-    void OnFilterCloseClicked();
     void OnPopulatingCompleted(const QStringList& watch_list);
 
 private:
     void SetupViews();
+    /// Brings the bar's view controls in line with the settings and the sort order.
+    void SyncBar();
     void SetupScrollAnimation();
     bool eventFilter(QObject* obj, QEvent* event) override;
     void changeEvent(QEvent*) override;
@@ -203,7 +207,6 @@ private:
     void UpdateControllerHints();
     /// Docks the sidebars beside the games, or lays them over the games on narrow windows.
     void UpdatePanelPlacement();
-    void RefreshCustomizeButtonIcon();
 
     friend class GameListSearchField;
 
@@ -220,11 +223,13 @@ private:
     QToolButton* customize_button = nullptr;
     GameDetailsPanel* details_panel = nullptr;
     QPropertyAnimation* details_animation = nullptr;
+    QSpacerItem* customize_panel_space = nullptr;
+    QSpacerItem* details_panel_space = nullptr;
     QPersistentModelIndex details_index;
     QTimer* details_timer = nullptr;
-    /// Holds a click's details sidebar back until it can no longer become a double-click.
-    QTimer* click_timer = nullptr;
     QPersistentModelIndex clicked_index;
+    QPoint clicked_global_pos;
+    QTimer* double_click_timer = nullptr;
     QThreadPool* details_pool = nullptr;
     QLabel* controller_hints = nullptr;
     bool controller_used = false;

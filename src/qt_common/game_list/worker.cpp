@@ -210,7 +210,8 @@ QString LooseExeFSName(const std::string& physical_name) {
     const auto is_storage_level = [](const QString& name) {
         if (name.compare(QStringLiteral("base"), Qt::CaseInsensitive) == 0 ||
             name.compare(QStringLiteral("update"), Qt::CaseInsensitive) == 0 ||
-            name.compare(QStringLiteral("updates"), Qt::CaseInsensitive) == 0) {
+            name.compare(QStringLiteral("updates"), Qt::CaseInsensitive) == 0 ||
+            name.compare(QStringLiteral("program"), Qt::CaseInsensitive) == 0) {
             return true;
         }
         return !name.isEmpty() &&
@@ -398,16 +399,19 @@ void GameListWorker::ProcessEvents(GameListModel* model) {
 
 template <typename F>
 void GameListWorker::RecordEvent(F&& func) {
+    bool notify;
     {
         // Lock queue to protect concurrent modification.
         std::scoped_lock lk(lock);
 
         // Add the function into the front of the queue.
+        notify = queued_events.empty();
         queued_events.emplace_front(std::move(func));
     }
 
-    // Data now available.
-    emit DataAvailable();
+    if (notify) {
+        emit DataAvailable();
+    }
 }
 
 void GameListWorker::AddTitlesToGameList(GameListDir* parent_dir, GameListItemType parent_type) {

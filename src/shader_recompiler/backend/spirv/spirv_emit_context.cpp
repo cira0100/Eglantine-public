@@ -654,19 +654,20 @@ Id DescType(EmitContext& ctx, Id sampled_type, Id pointer_type, u32 count) {
 // The global memory helpers are kept as calls (DontInline) and route with one switch. Inlined at
 // each of their calls, a program with ~30 candidate buffers took NVIDIA's compiler 2.4 s
 // (Ocarina's foliage compute programs; 0.6 s as calls), and Ocarina's market ran at ~45 instead
-// of ~58 FPS on an RTX 4070 SUPER. Task programs keep them inlined: as calls, the first of two
-// consecutive loads in Ocarina's tree task program returned 0 on NVIDIA (valid SPIR-V; also with a
-// single return), so every tree cell drew its 256-record cap (a wall of trees in Hyrule Field).
-// Mesh programs are fine as calls and carry the compile time: inlined, Ocarina's mesh pipelines
-// took 1-2.5 s each on NVIDIA and stalled draws that cannot be skipped (102 s for its 1,068
-// task/mesh pipelines, 42 s with calls). EDEN_NX2_LEAN_SSBO=0/1 forces inlined/calls for every
-// stage.
+// of ~58 FPS on an RTX 4070 SUPER. Task and mesh programs keep them inlined: NVIDIA mixes up the
+// results of consecutive calls there (valid SPIR-V; also with a single return). In Ocarina's tree
+// task program the first of two loads returned 0, so every tree cell drew its 256-record cap (a
+// wall of trees in Hyrule Field); in the Forest Temple ladder's mesh program an add on the first of
+// two vector loads got the second load's component, the probe-grid cell went out of range and the
+// ladder was lit black. Inlined, the mesh pipelines compile slower (1-2.5 s each on NVIDIA, 102 s
+// against 42 s for Ocarina's 1,068 task/mesh pipelines). EDEN_NX2_LEAN_SSBO=0/1 forces
+// inlined/calls for every stage.
 bool LeanGlobalMemory(Stage stage) {
     static const char* const forced = std::getenv("EDEN_NX2_LEAN_SSBO");
     if (forced != nullptr) {
         return forced[0] != '0';
     }
-    return stage != Stage::Task;
+    return stage != Stage::Task && stage != Stage::Mesh;
 }
 } // Anonymous namespace
 
@@ -1177,6 +1178,68 @@ void EmitContext::DefineWriteStorageCasLoopFunction(const Info& info) {
     write_storage_cas_loop_func = func;
 }
 
+void EmitContext::DeclareGlobalLoadOutputs(const IR::Program& program) {
+    for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
+        if (node.type != IR::AbstractSyntaxNode::Type::Block) {
+            continue;
+        }
+        for (const IR::Inst& inst : node.data.block->Instructions()) {
+            size_t words{};
+            switch (inst.GetOpcode()) {
+            case IR::Opcode::LoadGlobalU8:
+            case IR::Opcode::LoadGlobalS8:
+            case IR::Opcode::LoadGlobalU16:
+            case IR::Opcode::LoadGlobalS16:
+            case IR::Opcode::LoadGlobal32:
+                words = 1;
+                break;
+            case IR::Opcode::LoadGlobal64:
+                words = 2;
+                break;
+            case IR::Opcode::LoadGlobal128:
+                words = 4;
+                break;
+            default:
+                continue;
+            }
+            constexpr auto storage{spv::StorageClass::Function};
+            global_load_outputs.push_back(AddLocalVariable(TypePointer(storage, U32[words]),
+                                                            storage));
+        }
+    }
+}
+
+Id EmitContext::CallGlobalLoad(Id function, Id type, Id address) {
+    if (!global_load_output_parameters) {
+        return OpFunctionCall(type, function, address);
+    }
+    const Id output{global_load_outputs.at(next_global_load_output++)};
+    OpFunctionCall(void_id, function, address, output);
+    return OpLoad(type, output);
+}
+
+EmitContext::GlobalLoadFunction EmitContext::BeginGlobalLoad(
+    Id type, spv::FunctionControlMask control) {
+    if (!global_load_output_parameters) {
+        const Id function{OpFunction(type, control, TypeFunction(type, U64))};
+        return {function, OpFunctionParameter(U64), {}};
+    }
+    const Id pointer{TypePointer(spv::StorageClass::Function, type)};
+    const Id function{OpFunction(void_id, spv::FunctionControlMask::DontInline,
+                                 TypeFunction(void_id, U64, pointer))};
+    const Id address{OpFunctionParameter(U64)};
+    return {function, address, OpFunctionParameter(pointer)};
+}
+
+void EmitContext::ReturnGlobalLoad(Id output, Id value) {
+    if (global_load_output_parameters) {
+        OpStore(output, value);
+        OpReturn();
+    } else {
+        OpReturnValue(value);
+    }
+}
+
 void EmitContext::DefineRawGlobalMemoryFunctions(const Info& info) {
     raw_global_memory = true;
     // VTX-HLE's raw path uses a table search instead of the candidate-buffer switch. Keep its
@@ -1567,8 +1630,7 @@ void EmitContext::DefineRawGlobalMemoryFunctions(const Info& info) {
     constexpr u32 ALIGNMENT{4};
     const auto define_load{[&](Id type, RawCoverage::Op op) {
         const Id pointer_type{TypePointer(spv::StorageClass::PhysicalStorageBuffer, type)};
-        const Id func{OpFunction(type, helper_control, TypeFunction(type, U64))};
-        const Id addr{OpFunctionParameter(U64)};
+        const auto [func, addr, output] = BeginGlobalLoad(type, helper_control);
         AddLabel();
         const Id device{OpFunctionCall(U64, translate, addr)};
         const Id then_label{OpLabel()};
@@ -1578,10 +1640,10 @@ void EmitContext::DefineRawGlobalMemoryFunctions(const Info& info) {
         OpBranchConditional(mapped, then_label, end_label);
         AddLabel(then_label);
         const Id pointer{OpConvertUToPtr(pointer_type, device)};
-        OpReturnValue(OpLoad(type, pointer, spv::MemoryAccessMask::Aligned, ALIGNMENT));
+        ReturnGlobalLoad(output, OpLoad(type, pointer, spv::MemoryAccessMask::Aligned, ALIGNMENT));
         AddLabel(end_label);
         report(addr, op);
-        OpReturnValue(ConstantNull(type));
+        ReturnGlobalLoad(output, ConstantNull(type));
         OpFunctionEnd();
         return func;
     }};
@@ -1747,6 +1809,11 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     if (!info.uses_global_memory || !profile.support_int64) {
         return;
     }
+    global_load_output_parameters =
+        (profile.mesh_global_load_output_parameters &&
+         (stage == Stage::Task || stage == Stage::Mesh)) ||
+        (runtime_info.compute_global_load_output_parameters && stage == Stage::Compute &&
+         LeanGlobalMemory(stage));
     if (profile.support_raw_global_memory && info.uses_raw_global_memory) {
         DefineRawGlobalMemoryFunctions(info);
         return;
@@ -1762,7 +1829,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     const spv::FunctionControlMask load_control{
         inline_mesh_loads ? spv::FunctionControlMask::Inline : helper_control};
     const auto define_body{[&](DefPtr ssbo_member, Id addr, Id element_pointer, u32 shift,
-                               auto&& callback) {
+                               auto&& callback, bool route_with_switch = false) {
         AddLabel();
         const size_t num_buffers{info.storage_buffers_descriptors.size()};
         const u64 ssbo_align_mask{~(profile.min_ssbo_alignment - 1U)};
@@ -1825,7 +1892,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                 best_distance = OpSelect(U64, better, distance, best_distance);
                 best_index = OpSelect(U32[1], better, Const(static_cast<u32>(index)), best_index);
             }
-            if (LeanGlobalMemory(stage)) {
+            if (LeanGlobalMemory(stage) || route_with_switch) {
                 std::vector<Sirit::Literal> literals;
                 std::vector<Id> labels;
                 for (size_t index = 0; index < num_buffers; ++index) {
@@ -1869,9 +1936,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         }
     }};
     const auto define_load{[&](DefPtr ssbo_member, Id element_pointer, Id type, u32 shift) {
-        const Id function_type{TypeFunction(type, U64)};
-        const Id func_id{OpFunction(type, load_control, function_type)};
-        const Id addr{OpFunctionParameter(U64)};
+        const auto [func_id, addr, output] = BeginGlobalLoad(type, load_control);
         if (shift > 2 && SsboAlignFixEnabled() && profile.min_ssbo_alignment < (1U << shift)) {
             // Bindings are only aligned to min_ssbo_alignment, so read the words of the buffer
             // found for the address instead of a vector view that could start before the access.
@@ -1885,16 +1950,20 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                                 words[i] = OpLoad(U32[1], OpAccessChain(storage_types.U32.element,
                                                                          ssbo_id, zero, index));
                             }
-                            OpReturnValue(
-                                OpCompositeConstruct(type, std::span{words}.first(count)));
-                        });
-            OpReturnValue(ConstantNull(type));
+                            ReturnGlobalLoad(
+                                output, OpCompositeConstruct(type, std::span{words}.first(count)));
+                        },
+                        global_load_output_parameters);
+            ReturnGlobalLoad(output, ConstantNull(type));
             OpFunctionEnd();
             return func_id;
         }
         define_body(ssbo_member, addr, element_pointer, shift,
-                    [&](Id ssbo_pointer, Id, Id) { OpReturnValue(OpLoad(type, ssbo_pointer)); });
-        OpReturnValue(ConstantNull(type));
+                    [&](Id ssbo_pointer, Id, Id) {
+                        ReturnGlobalLoad(output, OpLoad(type, ssbo_pointer));
+                    },
+                    global_load_output_parameters);
+        ReturnGlobalLoad(output, ConstantNull(type));
         OpFunctionEnd();
         return func_id;
     }};
@@ -2036,10 +2105,16 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
 }
 
 void EmitContext::DefineRescalingInput(const Info& info) {
-    if (!info.uses_rescaling_uniform) {
+    const bool use_rectangle_mask = profile.runtime_rectangle_sampling && stage != Stage::Compute &&
+                                    stage != Stage::Task && stage != Stage::Mesh &&
+                                    !info.uses_render_area && !info.texture_descriptors.empty();
+    if (!info.uses_rescaling_uniform && !use_rectangle_mask) {
         return;
     }
     if (profile.unified_descriptor_binding) {
+        if (use_rectangle_mask) {
+            rectangle_textures_member_index = 3;
+        }
         DefineRescalingInputPushConstant();
     } else {
         DefineRescalingInputUniformConstant();
@@ -2047,7 +2122,7 @@ void EmitContext::DefineRescalingInput(const Info& info) {
 }
 
 void EmitContext::DefineRescalingInputPushConstant() {
-    boost::container::static_vector<Id, 3> members{};
+    boost::container::static_vector<Id, 4> members{};
     u32 member_index{0};
 
     rescaling_textures_type = TypeArray(U32[1], Const(4u));
@@ -2063,6 +2138,9 @@ void EmitContext::DefineRescalingInputPushConstant() {
     if (stage != Stage::Compute) {
         members.push_back(F32[1]);
         rescaling_downfactor_member_index = member_index++;
+    }
+    if (rectangle_textures_member_index != ~0U) {
+        members.push_back(rescaling_textures_type);
     }
     const Id push_constant_struct{TypeStruct(std::span(members.data(), members.size()))};
     Decorate(push_constant_struct, spv::Decoration::Block);
@@ -2081,6 +2159,10 @@ void EmitContext::DefineRescalingInputPushConstant() {
                        spv::Decoration::Offset,
                        static_cast<u32>(offsetof(RescalingLayout, down_factor)));
         MemberName(push_constant_struct, rescaling_downfactor_member_index, "down_factor");
+    }
+    if (rectangle_textures_member_index != ~0U) {
+        MemberDecorate(push_constant_struct, rectangle_textures_member_index,
+                       spv::Decoration::Offset, RECTANGLE_TEXTURES_OFFSET);
     }
     const Id pointer_type{TypePointer(spv::StorageClass::PushConstant, push_constant_struct)};
     rescaling_push_constants = AddGlobalVariable(pointer_type, spv::StorageClass::PushConstant);
@@ -2495,7 +2577,9 @@ void EmitContext::DefineInputs(const IR::Program& program) {
     if (info.uses_workgroup_id) {
         workgroup_id = DefineInput(*this, U32[3], false, spv::BuiltIn::WorkgroupId);
     }
-    if (info.uses_local_invocation_id) {
+    if (info.uses_local_invocation_id ||
+        ((stage == Stage::Task || stage == Stage::Mesh) && !runtime_info.mesh_as_compute &&
+         info.uses_subgroup_invocation_id)) {
         local_invocation_id = DefineInput(*this, U32[3], false, spv::BuiltIn::LocalInvocationId);
     }
     if (info.uses_invocation_id) {
@@ -2580,6 +2664,13 @@ void EmitContext::DefineInputs(const IR::Program& program) {
                     Decorate(input_position, spv::Decoration::PassthroughNV);
                 }
             }
+        }
+    }
+    if (runtime_info.clip_distance_varying_input) {
+        for (size_t i = 0; i < input_clip_distance_varyings.size(); ++i) {
+            const Id varying = DefineInput(*this, F32[4], true);
+            Decorate(varying, spv::Decoration::Location, runtime_info.clip_distance_locations[i]);
+            input_clip_distance_varyings[i] = varying;
         }
     }
     if (loads[IR::Attribute::InstanceId]) {
@@ -2679,6 +2770,16 @@ void EmitContext::DefineInputs(const IR::Program& program) {
         }
     }
     if (stage == Stage::TessellationEval) {
+        if (info.loads_tess_level_outer) {
+            const Id type{TypeArray(F32[1], Const(4U))};
+            input_tess_level_outer = DefineInput(*this, type, false, spv::BuiltIn::TessLevelOuter);
+            Decorate(input_tess_level_outer, spv::Decoration::Patch);
+        }
+        if (info.loads_tess_level_inner) {
+            const Id type{TypeArray(F32[1], Const(2U))};
+            input_tess_level_inner = DefineInput(*this, type, false, spv::BuiltIn::TessLevelInner);
+            Decorate(input_tess_level_inner, spv::Decoration::Patch);
+        }
         for (size_t index = 0; index < info.uses_patches.size(); ++index) {
             if (!info.uses_patches[index]) {
                 continue;
@@ -2747,6 +2848,10 @@ void EmitContext::DefineMesh(const IR::Program& program) {
         : primitive_vertices == 2 ? spv::BuiltIn::PrimitiveLineIndicesEXT
                                   : spv::BuiltIn::PrimitiveTriangleIndicesEXT,
         spv::StorageClass::Output);
+    mesh_cull_primitive =
+        DefineVariable(*this, TypeArray(U1, primitive_count), spv::BuiltIn::CullPrimitiveEXT,
+                       spv::StorageClass::Output);
+    Decorate(mesh_cull_primitive, spv::Decoration::PerPrimitiveEXT);
     std::array<Id, IR::NUM_GENERICS> generics[2]{};
     Id& point_size{mesh_point_size};
     Id primitive_layer{}, primitive_viewport{}, primitive_id_output{};
@@ -2880,6 +2985,16 @@ void EmitContext::DefineOutputs(const IR::Program& program) {
     if (runtime_info.convert_depth_mode || info.stores.AnyComponent(IR::Attribute::PositionX) ||
         stage == Stage::VertexB) {
         output_position = DefineOutput(*this, F32[4], invocations, spv::BuiltIn::Position);
+        const auto& capture =
+            runtime_info.xfb_varyings[static_cast<size_t>(IR::Attribute::PositionX)];
+        if (capture.components == 4) {
+            Decorate(output_position, spv::Decoration::XfbBuffer, capture.buffer);
+            Decorate(output_position, spv::Decoration::XfbStride, capture.stride);
+            Decorate(output_position, spv::Decoration::Offset, capture.offset);
+            if (stage == Stage::Geometry && capture.stream != 0) {
+                Decorate(output_position, spv::Decoration::Stream, capture.stream);
+            }
+        }
     }
     if (info.stores[IR::Attribute::PointSize] || runtime_info.fixed_state_point_size) {
         if (stage == Stage::Fragment) {
@@ -2891,13 +3006,28 @@ void EmitContext::DefineOutputs(const IR::Program& program) {
         if (stage == Stage::Fragment) {
             throw NotImplementedException("Storing ClipDistance in fragment stage");
         }
-        if (profile.max_user_clip_distances > 0) {
+        if (runtime_info.clip_distance_varying_output) {
+            const Id zero_vector = ConstantComposite(
+                F32[4], f32_zero_value, f32_zero_value, f32_zero_value, f32_zero_value);
+            for (size_t i = 0; i < output_clip_distance_varyings.size(); ++i) {
+                const std::optional<Id> initializer =
+                    stage == Stage::TessellationControl ? std::nullopt : std::optional{zero_vector};
+                const Id varying = DefineOutput(*this, F32[4], invocations, {}, initializer);
+                Decorate(varying, spv::Decoration::Location,
+                         runtime_info.clip_distance_locations[i]);
+                output_clip_distance_varyings[i] = varying;
+            }
+        } else if (profile.max_user_clip_distances > 0) {
+            AddCapability(spv::Capability::ClipDistance);
             const u32 used{(std::min)(profile.max_user_clip_distances, 8u)};
             const std::array<Id, 8> zero{f32_zero_value, f32_zero_value, f32_zero_value,
                                          f32_zero_value, f32_zero_value, f32_zero_value,
                                          f32_zero_value, f32_zero_value};
             const Id type{TypeArray(F32[1], Const(used))};
-            const Id initializer{ConstantComposite(type, std::span(zero).subspan(0, used))};
+            const std::optional<Id> initializer =
+                stage == Stage::TessellationControl
+                    ? std::nullopt
+                    : std::optional{ConstantComposite(type, std::span(zero).first(used))};
             clip_distances =
                 DefineOutput(*this, type, invocations, spv::BuiltIn::ClipDistance, initializer);
         }
@@ -2927,13 +3057,13 @@ void EmitContext::DefineOutputs(const IR::Program& program) {
     }
     switch (stage) {
     case Stage::TessellationControl:
-        if (info.stores_tess_level_outer) {
+        if (info.stores_tess_level_outer || info.loads_tess_level_outer) {
             const Id type{TypeArray(F32[1], Const(4U))};
             output_tess_level_outer =
                 DefineOutput(*this, type, std::nullopt, spv::BuiltIn::TessLevelOuter);
             Decorate(output_tess_level_outer, spv::Decoration::Patch);
         }
-        if (info.stores_tess_level_inner) {
+        if (info.stores_tess_level_inner || info.loads_tess_level_inner) {
             const Id type{TypeArray(F32[1], Const(2U))};
             output_tess_level_inner =
                 DefineOutput(*this, type, std::nullopt, spv::BuiltIn::TessLevelInner);

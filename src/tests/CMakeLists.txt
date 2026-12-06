@@ -8,8 +8,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 add_executable(tests
+    audio_core/opus_mailbox.cpp
     core/nx2_frame_interval.cpp
     video_core/upload_batch.cpp
+    video_core/end_renderpass_barriers.cpp
+    video_core/download_coalesce.cpp
     video_core/texture_swizzle.cpp
     core/nx2_oot_time.cpp
     core/address_space.cpp
@@ -50,6 +53,7 @@ add_executable(tests
     common/page_table.cpp
     common/progress_counter.cpp
     common/param_package.cpp
+    common/log_ring.cpp
     common/range_map.cpp
     common/range_set_subtract.cpp
     common/ring_buffer.cpp
@@ -62,6 +66,9 @@ add_executable(tests
     core/ldn.cpp
     core/internal_network/socket_proxy.cpp
     core/nup_writer.cpp
+    core/ncz_decompressor.cpp
+    core/firmware_manager.cpp
+    core/capture_album.cpp
     core/music_extract.cpp
     core/nup_zstd_read.cpp
     core/nx2_debug_server.cpp
@@ -98,6 +105,7 @@ add_executable(tests
     video_core/virtual_range_cache.cpp
     video_core/query_copy.cpp
     video_core/ampere_lowering.cpp
+    video_core/ampere_direct.cpp
     video_core/spirv_software_matrix.cpp
     video_core/ampere_geometry.cpp
     video_core/ampere_i2f.cpp
@@ -114,7 +122,13 @@ add_executable(tests
     video_core/plain_unswizzle.cpp
     video_core/uniform_stream_reuse.cpp
     video_core/shader_invalidation.cpp
+    video_core/vertex_input_cache.cpp
+    video_core/pipeline_layout_cache.cpp
+    video_core/nx2_backx.cpp
     video_core/descriptor_table.cpp
+    video_core/vp9_range_encoder.cpp
+    video_core/vulkan_surface.cpp
+    video_core/vk_timeline_waits.cpp
     video_core/global_address_tracking.cpp
     video_core/global_atomic_routing.cpp
     video_core/nvn_storage_descriptor.cpp
@@ -125,8 +139,10 @@ add_executable(tests
     video_core/indirect_reset.cpp
     video_core/ocarina_upscale.cpp
     input_common/calibration_configuration_job.cpp
+    input_common/input_engine.cpp
     common/vtx_hle_settings.cpp
     nvn/ampere_exec.cpp
+    nvn/ampere_direct_exec.cpp
     nvn/astc_bc.cpp
     nvn/astc_gpu.cpp
     nvn/backing_log.cpp

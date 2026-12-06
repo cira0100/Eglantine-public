@@ -12,12 +12,14 @@
 #include <array>
 #include <bit>
 #include <optional>
+#include <vector>
 
 #include <sirit/sirit.h>
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
 
 #include "shader_recompiler/backend/bindings.h"
+#include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/frontend/ir/program.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
@@ -178,11 +180,39 @@ struct CooperativeHmmaTypes {
     Id matrix_c{};
 };
 
+struct BindlessBlockCache {
+    ::Common::unordered_map<u64, Id> images;
+    ::Common::unordered_map<u32, Id> samplers;
+    ::Common::unordered_map<u64, Id> sampled_images;
+
+    void Clear() {
+        if (!images.empty()) {
+            images.clear();
+        }
+        if (!samplers.empty()) {
+            samplers.clear();
+        }
+        if (!sampled_images.empty()) {
+            sampled_images.clear();
+        }
+    }
+};
+
 class EmitContext final : public Sirit::Module {
 public:
     explicit EmitContext(const Profile& profile, const RuntimeInfo& runtime_info,
                          IR::Program& program, Bindings& binding);
     ~EmitContext();
+
+    Id AddLabel(Id label) {
+        bindless_block_cache.Clear();
+        return Sirit::Module::AddLabel(label);
+    }
+
+    Id AddLabel() {
+        bindless_block_cache.Clear();
+        return Sirit::Module::AddLabel();
+    }
 
     [[nodiscard]] Id Def(const IR::Value& value);
 
@@ -246,6 +276,13 @@ public:
         return it->second;
     }
 
+    Id RejectUnsupportedInstruction() {
+        error.emplace(EmitError::Kind::NotImplemented, "SPIR-V Instruction is not implemented");
+        return {};
+    }
+
+    // Checked at the end of each opcode before its result can be consumed.
+    std::optional<EmitError> error;
     const Profile& profile;
     const RuntimeInfo& runtime_info;
     Stage stage{};
@@ -323,6 +360,7 @@ public:
     Id point_coord{};
     Id tess_coord{};
     Id clip_distances{};
+    std::array<Id, 2> output_clip_distance_varyings{};
     Id layer{};
     Id viewport_index{};
     Id viewport_mask{};
@@ -341,6 +379,7 @@ public:
     u32 rescaling_textures_member_index{};
     u32 rescaling_images_member_index{};
     u32 rescaling_downfactor_member_index{};
+    u32 rectangle_textures_member_index{~0U};
     u32 texture_rescaling_index{};
     u32 image_rescaling_index{};
 
@@ -376,6 +415,12 @@ public:
 
     Id write_storage_cas_loop_func{};
 
+    void DeclareGlobalLoadOutputs(const IR::Program& program);
+    [[nodiscard]] Id CallGlobalLoad(Id function, Id type, Id address);
+    bool global_load_output_parameters{};
+    std::vector<Id> global_load_outputs;
+    size_t next_global_load_output{};
+
     Id load_global_func_u32{};
     Id load_global_func_u32x2{};
     Id load_global_func_u32x4{};
@@ -402,12 +447,15 @@ public:
 
     bool need_input_position_indirect{};
     Id input_position{};
+    std::array<Id, 2> input_clip_distance_varyings{};
     std::array<InputGenericInfo, 32> input_generics{};
 
     Id output_point_size{};
     Id output_position{};
     std::array<std::array<GenericElementInfo, 4>, 32> output_generics{};
 
+    Id input_tess_level_outer{};
+    Id input_tess_level_inner{};
     Id output_tess_level_outer{};
     Id output_tess_level_inner{};
     std::array<Id, 30> patches{};
@@ -437,6 +485,7 @@ public:
     Id mesh_primitive_count{};
     Id mesh_shared_u32{};   ///< pointer type to one workgroup word
     Id mesh_primitive_indices{};
+    Id mesh_cull_primitive{};
     Id mesh_point_size{}; ///< PointSize output array of a mesh program, if any
     MeshInfo mesh_info{};
     u32 mesh_threads{};
@@ -473,6 +522,7 @@ public:
     Id bindless_samplers{};
     Id bindless_sampler_type{};
     Id bindless_sampler_pointer_type{};
+    BindlessBlockCache bindless_block_cache;
 
     bool uses_nonuniform_sampled_image{};
     bool uses_nonuniform_storage_image{};
@@ -496,6 +546,13 @@ private:
     void DefineAttributeMemAccess(const Info& info);
     void DefineWriteStorageCasLoopFunction(const Info& info);
     void DefineGlobalMemoryFunctions(const IR::Program& program);
+    struct GlobalLoadFunction {
+        Id function;
+        Id address;
+        Id output;
+    };
+    GlobalLoadFunction BeginGlobalLoad(Id type, spv::FunctionControlMask control);
+    void ReturnGlobalLoad(Id output, Id value);
     void DefineRawGlobalMemoryFunctions(const Info& info);
     void DefineRescalingInput(const Info& info);
     void DefineRescalingInputPushConstant();
